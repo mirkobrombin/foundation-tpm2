@@ -1,0 +1,286 @@
+package tpm2
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Carries a TPM command to a TPM and its response back.
+contract Transport {
+    // Sends a whole command and returns the whole response.
+    fn Exchange(&self, command bytes.Bytes) Result<own bytes.Bytes, Error>
+
+    // Lets the TPM go.
+    fn Close(&self) void
+}
+
+fn transportFailure(problem linux.Error) Error {
+    .Transport(linux.Describe(problem))
+}
+
+fn responseLimit() u64 {
+    4096
+}
+
+fn waitReadable(descriptor i32, milliseconds i64) Result<void, Error> {
+    const opened = linux.NewPoller() else problem {
+        return .Err(transportFailure(problem))
+    }
+    const poller = opened
+    match poller.Watch(descriptor, 1) {
+        Ok: {}
+        Err(problem): {
+            return .Err(transportFailure(problem))
+        }
+    }
+    const ready = poller.Wait(milliseconds) else problem {
+        return .Err(transportFailure(problem))
+    }
+    if ready.TimedOut return .Err(.Transport("the TPM did not answer in time"))
+    .Ok
+}
+
+fn waitingForData(problem linux.Error) bool {
+    match problem {
+        Other(code): code == 11
+        _: false
+    }
+}
+
+fn readSome(descriptor i32, limit u64) Result<own bytes.Bytes, Error> {
+    var attempts u64 = 0
+    while attempts < 1000000 {
+        match linux.ReadSome(descriptor, limit) {
+            Ok(data): {
+                return .Ok(data)
+            }
+            Err(problem): {
+                if !waitingForData(problem) {
+                    return .Err(transportFailure(problem))
+                }
+            }
+        }
+        match waitReadable(descriptor, 120000) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        attempts += 1
+    }
+    .Err(.Transport("the TPM did not answer"))
+}
+
+fn readExactly(descriptor i32, count u64) Result<own bytes.Bytes, Error> {
+    const opened = bytes.NewBuilder(count) else {
+        return .Err(.TooLong("a response"))
+    }
+    var builder = opened
+    var got u64 = 0
+    while got < count {
+        const part = readSome(descriptor, count - got) else problem {
+            return .Err(problem)
+        }
+        const size = part.Len() else {
+            return .Err(.Transport("unreadable response"))
+        }
+        if size == 0 return .Err(.Transport("the TPM closed the connection"))
+        // The builder was made for `count` bytes and `size` is at most
+        // what is left.
+        discard builder.Write(part)
+        got += size
+    }
+    const whole = builder.Finish() else {
+        return .Err(.TooLong("a response"))
+    }
+    .Ok(whole)
+}
+
+fn writeAll(descriptor i32, data bytes.Bytes) Result<void, Error> {
+    match linux.WriteAll(descriptor, data) {
+        Ok: .Ok
+        Err(problem): .Err(transportFailure(problem))
+    }
+}
+
+// A TPM character device, such as `/dev/tpmrm0`, the kernel resource
+// manager.
+struct Device implements Transport {
+    descriptor i32
+
+    // Writes the command and reads the whole response in one read, as
+    // the kernel hands it over.
+    fn Exchange(&self, command bytes.Bytes) Result<own bytes.Bytes, Error> {
+        match writeAll(self.descriptor, command) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        readSome(self.descriptor, responseLimit())
+    }
+
+    // Closes the descriptor; later calls do nothing.
+    fn Close(&self) void {
+        if self.descriptor < 0 return
+        linux.CloseDescriptor(self.descriptor)
+        self.descriptor = -1
+    }
+
+    fn drop(&self) void {
+        self.Close()
+    }
+}
+
+// Opens a TPM character device.
+fn OpenDevice(path String) Result<own Device, Error> {
+    const descriptor = linux.OpenToUpdate(path) else problem {
+        return .Err(.Transport(path + ": " + linux.Describe(problem)))
+    }
+    .Ok(own Device { descriptor = descriptor })
+}
+
+// The command port of a software TPM, swtpm or the Microsoft simulator,
+// speaking the simulator's socket protocol.
+struct Simulator implements Transport {
+    descriptor i32
+
+    // Frames the command as TPM_SEND_COMMAND for locality zero and reads
+    // the sized response and its acknowledgement.
+    fn Exchange(&self, command bytes.Bytes) Result<own bytes.Bytes, Error> {
+        const size = command.Len() else {
+            return .Err(.Transport("unreadable command"))
+        }
+        var frame = NewWriter()
+        frame.U32(8)
+        frame.U8(0)
+        frame.U32(size)
+        frame.Raw(command)
+        const framed = frame.Finish() else problem {
+            return .Err(problem)
+        }
+        match writeAll(self.descriptor, framed) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const header = readExactly(self.descriptor, 4) else problem {
+            return .Err(problem)
+        }
+        const readerRead = NewReader(header) else problem {
+            return .Err(problem)
+        }
+        var reader = readerRead
+        const length = reader.U32() else problem {
+            return .Err(problem)
+        }
+        if length > responseLimit() return .Err(.TooLong("a response"))
+        const response = readExactly(self.descriptor, length) else problem {
+            return .Err(problem)
+        }
+        const acknowledgement = readExactly(self.descriptor, 4) else problem {
+            return .Err(problem)
+        }
+        const ackRead = NewReader(acknowledgement) else problem {
+            return .Err(problem)
+        }
+        var ack = ackRead
+        const status = ack.U32() else problem {
+            return .Err(problem)
+        }
+        if status != 0 {
+            return .Err(.Transport("the simulator refused the command"))
+        }
+        .Ok(response)
+    }
+
+    // Closes the descriptor; later calls do nothing.
+    fn Close(&self) void {
+        if self.descriptor < 0 return
+        linux.CloseDescriptor(self.descriptor)
+        self.descriptor = -1
+    }
+
+    fn drop(&self) void {
+        self.Close()
+    }
+}
+
+// Connects to the command port of a software TPM at a numeric
+// `address:port`.
+fn OpenSimulator(where String) Result<own Simulator, Error> {
+    const descriptor = linux.ConnectInternet(where) else problem {
+        return .Err(.Transport(where + ": " + linux.Describe(problem)))
+    }
+    var simulator = own Simulator { descriptor = descriptor }
+    const opened = linux.NewPoller() else problem {
+        return .Err(transportFailure(problem))
+    }
+    const poller = opened
+    match poller.Watch(descriptor, 1) {
+        Ok: {}
+        Err(problem): {
+            return .Err(transportFailure(problem))
+        }
+    }
+    match poller.WatchWritable(descriptor, 1, true) {
+        Ok: {}
+        Err(problem): {
+            return .Err(transportFailure(problem))
+        }
+    }
+    const ready = poller.Wait(10000) else problem {
+        return .Err(transportFailure(problem))
+    }
+    if ready.TimedOut return .Err(.Transport(where + ": no answer"))
+    match linux.ConnectOutcome(descriptor) {
+        Ok: {}
+        Err(problem): {
+            return .Err(.Transport(where + ": " + linux.Describe(problem)))
+        }
+    }
+    .Ok(simulator)
+}
+
+fn optionOf(options String, name String, fallback String) String {
+    const parts = texts.Split(options, 44)
+    const prefix = name + "="
+    var index i32 = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        if text.StartsWith(part, prefix) {
+            return texts.Slice(part, text.ByteLen(prefix), text.ByteLen(part))
+        }
+        index += 1
+    }
+    text.Copy(fallback)
+}
+
+// Opens the TPM a TCTI configuration string names, in the form the TSS
+// uses: `device:<path>`, `swtpm:host=<address>,port=<port>` or
+// `mssim:host=<address>,port=<port>`.
+fn OpenConfigured(configuration String) Result<own Transport, Error> {
+    const halves = texts.Cut(configuration, ":")
+    const kind = text.Copy(halves.Before)
+    const options = text.Copy(halves.After)
+    if kind == "device" {
+        var path = options
+        if path == "" {
+            path = "/dev/tpmrm0"
+        }
+        const device = OpenDevice(path) else problem {
+            return .Err(problem)
+        }
+        return .Ok(device)
+    }
+    if kind == "swtpm" || kind == "mssim" {
+        const host = optionOf(options, "host", "127.0.0.1")
+        const port = optionOf(options, "port", "2321")
+        const simulator = OpenSimulator(host + ":" + port) else problem {
+            return .Err(problem)
+        }
+        return .Ok(simulator)
+    }
+    .Err(.Transport("unknown TCTI: " + kind))
+}

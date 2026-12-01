@@ -1,0 +1,118 @@
+package tpm2
+
+import linux
+import std.bytes
+import std.env
+import std.fs
+
+fn scratch() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        Some(value): value
+        None: "/tmp"
+    }
+}
+
+fn startSimulator(program String, state String) Result<i32, Absent> {
+    const arguments = program + "\0socket\0--tpm2\0--tpmstate\0dir=" + state +
+        "\0--server\0type=tcp,port=2631\0--ctrl\0type=tcp,port=2632\0" +
+        "--flags\0not-need-init,startup-clear\0"
+    const started = linux.Start(linux.NewProgram(program, arguments)) else {
+        return .Err(.Nothing)
+    }
+    .Ok(started)
+}
+
+fn connected() Result<own TPM, Absent> {
+    var tries = 0
+    while tries < 100 {
+        match OpenConfigured("swtpm:host=127.0.0.1,port=2631") {
+            Ok(transport): {
+                return .Ok(NewTPM($transport))
+            }
+            Err(_): {}
+        }
+        linux.Pause(50)
+        tries += 1
+    }
+    .Err(.Nothing)
+}
+
+// Stands for a simulator that could not be reached.
+enum Absent {
+    // Holds nothing.
+    Nothing
+}
+
+fn sealRoundTrip(&chip TPM) void {
+    const storage = StorageTemplate() else {
+        expect(false)
+        return
+    }
+    const parent = chip.CreatePrimary(Owner(), storage) else {
+        expect(false)
+        return
+    }
+    const template = SealTemplate(Nothing()) else {
+        expect(false)
+        return
+    }
+    const secret = bytes.FromText("thirty-two bytes of key material")
+    const pin = bytes.FromText("1234")
+    const created = chip.Create(parent, pin, secret, template) else {
+        expect(false)
+        return
+    }
+    const loaded = chip.Load(parent, created.Private, created.Public) else {
+        expect(false)
+        return
+    }
+    const opened = chip.Unseal(loaded.Handle, pin) else {
+        expect(false)
+        return
+    }
+    expect(bytes.ConstantTimeEqual(opened, secret))
+    var refused = false
+    match chip.Unseal(loaded.Handle, bytes.FromText("9999")) {
+        Ok(_): {}
+        Err(problem): match problem {
+            Response(code): {
+                refused = IsAuthFailure(code)
+            }
+            _: {}
+        }
+    }
+    expect(refused)
+}
+
+test "a secret sealed to a PIN opens with it and only with it" {
+    const program = linux.FindProgram("swtpm")
+    if program == "" return
+    const state = fs.CreateTempDirectory(scratch(), "tpm2-test-") else {
+        expect(false)
+        return
+    }
+    const process = startSimulator(program, state) else {
+        expect(false)
+        return
+    }
+    match connected() {
+        Ok(found): {
+            var chip = found
+            match chip.Startup() {
+                Ok: {}
+                Err(_): {}
+            }
+            sealRoundTrip(&chip)
+        }
+        Err(_): expect(false)
+    }
+    // The simulator is ours; it ends with the test either way.
+    discard linux.Signal(process, 9)
+    // See above.
+    discard linux.WaitFor(process)
+    // A directory left behind holds only the simulator state.
+    discard fs.RemoveTree(state, 64, 4)
+}

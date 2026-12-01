@@ -1,0 +1,813 @@
+package tpm2
+
+import std.bytes
+
+fn noSessionsTag() u64 {
+    32769
+}
+
+fn sessionsTag() u64 {
+    32770
+}
+
+fn passwordSession() u64 {
+    1073741833
+}
+
+fn continueSession() u64 {
+    1
+}
+
+// One command being put together: its code, the handles it works on and
+// its parameters.
+struct Request {
+    code u64
+    handles own Writer
+    names own Writer
+    // Holds the parameters, written by the caller after the handles.
+    Params own Writer
+    count u64
+
+    // Adds a handle whose name is the handle itself, as for hierarchies,
+    // persistent objects without a policy and NV indices used only with
+    // a password.
+    fn Handle(&self, handle u64) void {
+        self.handles.U32(handle)
+        self.names.U32(handle)
+        self.count += 1
+    }
+
+    // Adds a handle with its name, needed when a policy or HMAC session
+    // authorizes the command.
+    fn Named(&self, handle u64, name bytes.Bytes) void {
+        self.handles.U32(handle)
+        self.names.Raw(name)
+        self.count += 1
+    }
+}
+
+// Starts a command.
+fn NewRequest(code u64) own Request {
+    own Request {
+        code = code
+        handles = NewWriter()
+        names = NewWriter()
+        Params = NewWriter()
+        count = 0
+    }
+}
+
+// The parts of a response a caller reads.
+struct Reply {
+    // Holds the first handle the response carries, or zero.
+    Handle u64
+    // Reads the response parameters.
+    Params own Reader
+}
+
+// A policy session started with `StartPolicy`, kept between commands.
+struct PolicySession {
+    // Holds the session handle.
+    Handle u64
+    nonce own bytes.Bytes
+    // Tells whether PolicyAuthValue ran, so that using the session needs
+    // an HMAC keyed with the authorization value.
+    WithValue bool
+}
+
+fn trimmedValue(value bytes.Bytes) Result<own bytes.Bytes, Error> {
+    const sizeRead = value.Len() else {
+        return .Err(.Malformed("unreadable value"))
+    }
+    var size = sizeRead
+    while size > 0 {
+        const last = value.At(size - 1) else {
+            return .Err(.Malformed("unreadable value"))
+        }
+        if last != 0 break
+        size -= 1
+    }
+    const kept = value.Slice(0, size) else {
+        return .Err(.Malformed("unreadable value"))
+    }
+    .Ok(kept)
+}
+
+fn digest(parts bytes.Bytes) Result<own bytes.Bytes, Error> {
+    var hash = bytes.NewSha256()
+    match hash.WriteBytes(parts) {
+        Ok: {}
+        Err(_): {
+            return .Err(.TooLong("a digest input"))
+        }
+    }
+    const done = hash.Finish() else {
+        return .Err(.TooLong("a digest input"))
+    }
+    .Ok(done)
+}
+
+fn hmac(key bytes.Bytes, value bytes.Bytes) Result<own bytes.Bytes, Error> {
+    const mac = bytes.HmacSha256(key, value) else {
+        return .Err(.TooLong("an HMAC input"))
+    }
+    .Ok(mac)
+}
+
+fn header(tag u64, size u64, code u64) own Writer {
+    var out = NewWriter()
+    out.U16(tag)
+    out.U32(size)
+    out.U32(code)
+    out
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// A TPM reached through a transport.
+struct TPM {
+    transport own Transport
+
+    fn exchange(&self, command bytes.Bytes) Result<own Reader, Error> {
+        const response = self.transport.Exchange(command) else problem {
+            return .Err(problem)
+        }
+        const readerRead = NewReader(response) else problem {
+            return .Err(problem)
+        }
+        var reader = readerRead
+        const tag = reader.U16() else problem {
+            return .Err(problem)
+        }
+        const size = reader.U32() else problem {
+            return .Err(problem)
+        }
+        const code = reader.U32() else problem {
+            return .Err(problem)
+        }
+        if code != 0 return .Err(.Response(code))
+        if size != reader.size return .Err(.Malformed("response size"))
+        if tag != noSessionsTag() && tag != sessionsTag() {
+            return .Err(.Malformed("response tag"))
+        }
+        .Ok(reader)
+    }
+
+    fn assemble(
+        &self,
+        code u64,
+        handles bytes.Bytes,
+        params bytes.Bytes,
+        sessions bytes.Bytes
+    ) Result<own bytes.Bytes, Error> {
+        const sessionSize = lengthOf(sessions)
+        var tag = noSessionsTag()
+        var size u64 = 10 + lengthOf(handles) + lengthOf(params)
+        if sessionSize > 0 {
+            tag = sessionsTag()
+            size += 4 + sessionSize
+        }
+        var out = header(tag, size, code)
+        out.Raw(handles)
+        if sessionSize > 0 {
+            out.U32(sessionSize)
+            out.Raw(sessions)
+        }
+        out.Raw(params)
+        out.Finish()
+    }
+
+    fn reply(
+        &self,
+        $reader own Reader,
+        handles u64,
+        sessions bool
+    ) Result<own Reply, Error> {
+        var rest = reader
+        var first u64 = 0
+        var index u64 = 0
+        while index < handles {
+            const handle = rest.U32() else problem {
+                return .Err(problem)
+            }
+            if index == 0 {
+                first = handle
+            }
+            index += 1
+        }
+        if !sessions {
+            const params = rest.Take(rest.Left()) else problem {
+                return .Err(problem)
+            }
+            const parsed = NewReader(params) else problem {
+                return .Err(problem)
+            }
+            return .Ok(own Reply { Handle = first Params = parsed })
+        }
+        const size = rest.U32() else problem {
+            return .Err(problem)
+        }
+        const params = rest.Take(size) else problem {
+            return .Err(problem)
+        }
+        const parsed = NewReader(params) else problem {
+            return .Err(problem)
+        }
+        .Ok(own Reply { Handle = first Params = parsed })
+    }
+
+    // Sends a command with no session and reads `handles` response
+    // handles.
+    fn Send(&self, $request own Request, handles u64) Result<own Reply, Error> {
+        var taken = request
+        const handleBytes = taken.handles.Finish() else problem {
+            return .Err(problem)
+        }
+        const params = taken.Params.Finish() else problem {
+            return .Err(problem)
+        }
+        const command = self.assemble(
+            taken.code,
+            handleBytes,
+            params,
+            Nothing()
+        ) else problem {
+            return .Err(problem)
+        }
+        const reader = self.exchange(command) else problem {
+            return .Err(problem)
+        }
+        self.reply($reader, handles, false)
+    }
+
+    // Sends a command authorized by a password session.
+    fn SendPassword(
+        &self,
+        $request own Request,
+        handles u64,
+        value bytes.Bytes
+    ) Result<own Reply, Error> {
+        var taken = request
+        const handleBytes = taken.handles.Finish() else problem {
+            return .Err(problem)
+        }
+        const params = taken.Params.Finish() else problem {
+            return .Err(problem)
+        }
+        var session = NewWriter()
+        session.U32(passwordSession())
+        session.Empty()
+        session.U8(continueSession())
+        session.Sized(value)
+        const area = session.Finish() else problem {
+            return .Err(problem)
+        }
+        const command = self.assemble(
+            taken.code,
+            handleBytes,
+            params,
+            area
+        ) else problem {
+            return .Err(problem)
+        }
+        const reader = self.exchange(command) else problem {
+            return .Err(problem)
+        }
+        self.reply($reader, handles, true)
+    }
+
+    // Sends a command authorized by a policy session. When the policy ran
+    // PolicyAuthValue, the session HMAC is keyed with `value`, the
+    // authorization value of the object; the response HMAC is checked
+    // the same way.
+    fn SendPolicy(
+        &self,
+        $request own Request,
+        handles u64,
+        &session PolicySession,
+        value bytes.Bytes
+    ) Result<own Reply, Error> {
+        var taken = request
+        const code = taken.code
+        const names = taken.names.Finish() else problem {
+            return .Err(problem)
+        }
+        const params = taken.Params.Finish() else problem {
+            return .Err(problem)
+        }
+        const handleBytes = taken.handles.Finish() else problem {
+            return .Err(problem)
+        }
+        var hashed = NewWriter()
+        hashed.U32(code)
+        hashed.Raw(names)
+        hashed.Raw(params)
+        const commandBytes = hashed.Finish() else problem {
+            return .Err(problem)
+        }
+        const commandHash = digest(commandBytes) else problem {
+            return .Err(problem)
+        }
+        var key = Nothing()
+        if session.WithValue {
+            const keyRead = trimmedValue(value) else problem {
+                return .Err(problem)
+            }
+            key = keyRead
+        }
+        const caller = bytes.Random(32) else {
+            return .Err(.Transport("no randomness"))
+        }
+        var signed = NewWriter()
+        signed.Raw(commandHash)
+        signed.Raw(caller)
+        signed.Raw(session.nonce)
+        signed.U8(continueSession())
+        const signedBytes = signed.Finish() else problem {
+            return .Err(problem)
+        }
+        var mac = Nothing()
+        if session.WithValue {
+            const macRead = hmac(key, signedBytes) else problem {
+                return .Err(problem)
+            }
+            mac = macRead
+        }
+        var area = NewWriter()
+        area.U32(session.Handle)
+        area.Sized(caller)
+        area.U8(continueSession())
+        area.Sized(mac)
+        const areaBytes = area.Finish() else problem {
+            return .Err(problem)
+        }
+        const command = self.assemble(
+            code,
+            handleBytes,
+            params,
+            areaBytes
+        ) else problem {
+            return .Err(problem)
+        }
+        const readerRead = self.exchange(command) else problem {
+            return .Err(problem)
+        }
+        var reader = readerRead
+        var index u64 = 0
+        while index < handles {
+            match reader.U32() {
+                Ok(_): {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            index += 1
+        }
+        const paramSize = reader.U32() else problem {
+            return .Err(problem)
+        }
+        const answered = reader.Take(paramSize) else problem {
+            return .Err(problem)
+        }
+        const fresh = reader.Sized() else problem {
+            return .Err(problem)
+        }
+        const attributes = reader.U8() else problem {
+            return .Err(problem)
+        }
+        const check = reader.Sized() else problem {
+            return .Err(problem)
+        }
+        if session.WithValue {
+            var responseHashed = NewWriter()
+            responseHashed.U32(0)
+            responseHashed.U32(code)
+            responseHashed.Raw(answered)
+            const responseBytes = responseHashed.Finish() else problem {
+                return .Err(problem)
+            }
+            const responseHash = digest(responseBytes) else problem {
+                return .Err(problem)
+            }
+            var expected = NewWriter()
+            expected.Raw(responseHash)
+            expected.Raw(fresh)
+            expected.Raw(caller)
+            expected.U8(attributes)
+            const expectedBytes = expected.Finish() else problem {
+                return .Err(problem)
+            }
+            const wanted = hmac(key, expectedBytes) else problem {
+                return .Err(problem)
+            }
+            if !bytes.ConstantTimeEqual(wanted, check) {
+                return .Err(.Malformed("the response HMAC does not match"))
+            }
+        }
+        session.nonce = fresh
+        const parsed = NewReader(answered) else problem {
+            return .Err(problem)
+        }
+        .Ok(own Reply { Handle = 0 Params = parsed })
+    }
+
+    // Starts the TPM after a reset with TPM_SU_CLEAR. A TPM that already
+    // started answers TPM_RC_INITIALIZE.
+    fn Startup(&self) Result<void, Error> {
+        var request = NewRequest(324)
+        request.Params.U16(0)
+        match self.Send($request, 0) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Reads the public area and the name of a loaded or persistent
+    // object.
+    fn ReadPublic(&self, handle u64) Result<own Public, Error> {
+        var request = NewRequest(371)
+        request.Handle(handle)
+        const replyRead = self.Send($request, 0) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        const whole = reply.Params.SizedWhole() else problem {
+            return .Err(problem)
+        }
+        const name = reply.Params.Sized() else problem {
+            return .Err(problem)
+        }
+        ParsePublic(whole, name)
+    }
+
+    // Creates a primary object in a hierarchy whose authorization value is
+    // empty and returns its transient handle.
+    fn CreatePrimary(
+        &self,
+        hierarchy u64,
+        template bytes.Bytes
+    ) Result<u64, Error> {
+        var request = NewRequest(305)
+        request.Handle(hierarchy)
+        const create = sensitive(Nothing(), Nothing()) else problem {
+            return .Err(problem)
+        }
+        request.Params.Raw(create)
+        request.Params.Sized(template)
+        creationParams(&request)
+        const reply = self.SendPassword($request, 1, Nothing()) else problem {
+            return .Err(problem)
+        }
+        .Ok(reply.Handle)
+    }
+
+    // Makes a transient object persistent at `persistent` with the owner
+    // authorization, which must be empty.
+    fn EvictControl(&self, transient u64, persistent u64) Result<void, Error> {
+        var request = NewRequest(288)
+        request.Handle(Owner())
+        request.Handle(transient)
+        request.Params.U32(persistent)
+        match self.SendPassword($request, 0, Nothing()) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Unloads a transient object or ends a session.
+    fn FlushContext(&self, handle u64) Result<void, Error> {
+        var request = NewRequest(357)
+        request.Params.U32(handle)
+        match self.Send($request, 0) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Creates an object under a parent with an empty authorization value.
+    // `value` becomes the authorization value of the new object and `data`
+    // its sealed data, empty for a key.
+    fn Create(
+        &self,
+        parent u64,
+        value bytes.Bytes,
+        data bytes.Bytes,
+        template bytes.Bytes
+    ) Result<own Created, Error> {
+        var request = NewRequest(339)
+        request.Handle(parent)
+        const create = sensitive(value, data) else problem {
+            return .Err(problem)
+        }
+        request.Params.Raw(create)
+        request.Params.Sized(template)
+        creationParams(&request)
+        const replyRead = self.SendPassword(
+            $request,
+            0,
+            Nothing()
+        ) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        const private = reply.Params.SizedWhole() else problem {
+            return .Err(problem)
+        }
+        const public = reply.Params.SizedWhole() else problem {
+            return .Err(problem)
+        }
+        .Ok(own Created { Private = private Public = public })
+    }
+
+    // Loads an object, both parts as stored in files, under a parent with
+    // an empty authorization value.
+    fn Load(
+        &self,
+        parent u64,
+        private bytes.Bytes,
+        public bytes.Bytes
+    ) Result<own Loaded, Error> {
+        var request = NewRequest(343)
+        request.Handle(parent)
+        request.Params.Raw(private)
+        request.Params.Raw(public)
+        const replyRead = self.SendPassword(
+            $request,
+            1,
+            Nothing()
+        ) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        const name = reply.Params.Sized() else problem {
+            return .Err(problem)
+        }
+        .Ok(own Loaded { Handle = reply.Handle Name = name })
+    }
+
+    // Returns the sealed data of a loaded object authorized by its
+    // authorization value.
+    fn Unseal(
+        &self,
+        handle u64,
+        value bytes.Bytes
+    ) Result<own bytes.Bytes, Error> {
+        var request = NewRequest(350)
+        request.Handle(handle)
+        const replyRead = self.SendPassword($request, 0, value) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        reply.Params.Sized()
+    }
+
+    // Returns the sealed data of a loaded object through a policy session
+    // that ran PolicyAuthValue, keyed with the object's authorization
+    // value.
+    fn UnsealWithPolicy(
+        &self,
+        loaded Loaded,
+        &session PolicySession,
+        value bytes.Bytes
+    ) Result<own bytes.Bytes, Error> {
+        var request = NewRequest(350)
+        request.Named(loaded.Handle, loaded.Name)
+        const replyRead = self.SendPolicy(
+            $request,
+            0,
+            &session,
+            value
+        ) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        reply.Params.Sized()
+    }
+
+    // Starts an unbound, unsalted policy session with SHA-256; a trial
+    // session only computes a policy digest.
+    fn StartPolicy(&self, trial bool) Result<own PolicySession, Error> {
+        var request = NewRequest(374)
+        request.Handle(NullHierarchy())
+        request.Handle(NullHierarchy())
+        const caller = bytes.Random(32) else {
+            return .Err(.Transport("no randomness"))
+        }
+        request.Params.Sized(caller)
+        request.Params.Empty()
+        if trial {
+            request.Params.U8(3)
+        } else {
+            request.Params.U8(1)
+        }
+        request.Params.U16(algorithmNull())
+        request.Params.U16(algorithmSha256())
+        const replyRead = self.Send($request, 1) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        const nonce = reply.Params.Sized() else problem {
+            return .Err(problem)
+        }
+        .Ok(own PolicySession {
+            Handle = reply.Handle
+            nonce = nonce
+            WithValue = false
+        })
+    }
+
+    // Requires the authorization value of the object in an HMAC.
+    fn PolicyAuthValue(&self, &session PolicySession) Result<void, Error> {
+        var request = NewRequest(363)
+        request.Handle(session.Handle)
+        match self.Send($request, 0) {
+            Ok(_): {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        session.WithValue = true
+        .Ok
+    }
+
+    // Requires the selected PCRs to hold the values they hold now.
+    fn PolicyPCR(
+        &self,
+        session PolicySession,
+        selection bytes.Bytes
+    ) Result<void, Error> {
+        var request = NewRequest(383)
+        request.Handle(session.Handle)
+        request.Params.Empty()
+        request.Params.Raw(selection)
+        match self.Send($request, 0) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Returns the policy digest a session has built.
+    fn PolicyGetDigest(
+        &self,
+        session PolicySession
+    ) Result<own bytes.Bytes, Error> {
+        var request = NewRequest(393)
+        request.Handle(session.Handle)
+        const replyRead = self.Send($request, 0) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        reply.Params.Sized()
+    }
+
+    // Returns TPM properties from `first` on, at most `count`, as their
+    // TPML_TAGGED_TPM_PROPERTY list.
+    fn Properties(&self, first u64, count u64) Result<own bytes.Bytes, Error> {
+        var request = NewRequest(378)
+        request.Params.U32(6)
+        request.Params.U32(first)
+        request.Params.U32(count)
+        const replyRead = self.Send($request, 0) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        match reply.Params.U8() {
+            Ok(_): {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match reply.Params.U32() {
+            Ok(_): {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        reply.Params.Take(reply.Params.Left())
+    }
+
+    // Reads the public area of an NV index, to tell whether it exists.
+    fn NVReadPublic(&self, index u64) Result<void, Error> {
+        var request = NewRequest(361)
+        request.Handle(index)
+        match self.Send($request, 0) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Defines an NV index in the owner hierarchy with an empty
+    // authorization value and no policy.
+    fn NVDefineSpace(
+        &self,
+        index u64,
+        attributes u64,
+        size u64
+    ) Result<void, Error> {
+        var request = NewRequest(298)
+        request.Handle(Owner())
+        request.Params.Empty()
+        var area = NewWriter()
+        area.U32(index)
+        area.U16(algorithmSha256())
+        area.U32(attributes)
+        area.Empty()
+        area.U16(size)
+        const public = area.Finish() else problem {
+            return .Err(problem)
+        }
+        request.Params.Sized(public)
+        match self.SendPassword($request, 0, Nothing()) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Writes data at the start of an NV index with the owner authorization.
+    fn NVWrite(&self, index u64, data bytes.Bytes) Result<void, Error> {
+        var request = NewRequest(311)
+        request.Handle(Owner())
+        request.Handle(index)
+        request.Params.Sized(data)
+        request.Params.U16(0)
+        match self.SendPassword($request, 0, Nothing()) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Reads `size` bytes at the start of an NV index with the owner
+    // authorization.
+    fn NVRead(&self, index u64, size u64) Result<own bytes.Bytes, Error> {
+        var request = NewRequest(334)
+        request.Handle(Owner())
+        request.Handle(index)
+        request.Params.U16(size)
+        request.Params.U16(0)
+        const replyRead = self.SendPassword(
+            $request,
+            0,
+            Nothing()
+        ) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        reply.Params.Sized()
+    }
+
+    // Adds one to an NV counter with the owner authorization.
+    fn NVIncrement(&self, index u64) Result<void, Error> {
+        var request = NewRequest(308)
+        request.Handle(Owner())
+        request.Handle(index)
+        match self.SendPassword($request, 0, Nothing()) {
+            Ok(_): .Ok
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Signs a SHA-256 digest with an ECDSA key authorized by its
+    // authorization value.
+    fn SignDigest(
+        &self,
+        handle u64,
+        value bytes.Bytes,
+        hash bytes.Bytes
+    ) Result<own Signature, Error> {
+        var request = NewRequest(349)
+        request.Handle(handle)
+        request.Params.Sized(hash)
+        request.Params.U16(algorithmEcdsa())
+        request.Params.U16(algorithmSha256())
+        request.Params.U16(32804)
+        request.Params.U32(NullHierarchy())
+        request.Params.Empty()
+        const replyRead = self.SendPassword($request, 0, value) else problem {
+            return .Err(problem)
+        }
+        var reply = replyRead
+        match reply.Params.Skip(4) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const r = reply.Params.Sized() else problem {
+            return .Err(problem)
+        }
+        const s = reply.Params.Sized() else problem {
+            return .Err(problem)
+        }
+        .Ok(own Signature { R = r S = s })
+    }
+}
+
+// Reaches a TPM through a transport.
+fn NewTPM($transport own Transport) own TPM {
+    own TPM { transport = transport }
+}

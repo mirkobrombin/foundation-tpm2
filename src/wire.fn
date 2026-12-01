@@ -1,0 +1,201 @@
+package tpm2
+
+import std.bytes
+
+fn wireLimit() u64 {
+    8192
+}
+
+// Builds a big-endian TPM structure. A value that does not fit is
+// remembered and reported by `Finish`.
+struct Writer {
+    builder own bytes.Builder
+    failed bool
+
+    fn number(&self, value u64, size u64) void {
+        var shift = size * 8
+        while shift > 0 {
+            shift -= 8
+            match self.builder.WriteByte((value >> shift) & 255) {
+                Ok: {}
+                Err(_): {
+                    self.failed = true
+                }
+            }
+        }
+    }
+
+    // Adds one byte.
+    fn U8(&self, value u64) void {
+        self.number(value, 1)
+    }
+
+    // Adds two bytes.
+    fn U16(&self, value u64) void {
+        self.number(value, 2)
+    }
+
+    // Adds four bytes.
+    fn U32(&self, value u64) void {
+        self.number(value, 4)
+    }
+
+    // Adds eight bytes.
+    fn U64(&self, value u64) void {
+        self.number(value, 8)
+    }
+
+    // Adds bytes as they are.
+    fn Raw(&self, data bytes.Bytes) void {
+        match self.builder.Write(data) {
+            Ok: {}
+            Err(_): {
+                self.failed = true
+            }
+        }
+    }
+
+    // Adds bytes after their length in two bytes, the shape of every
+    // TPM2B structure.
+    fn Sized(&self, data bytes.Bytes) void {
+        const size = data.Len() else {
+            self.failed = true
+            return
+        }
+        if size > 65535 {
+            self.failed = true
+            return
+        }
+        self.U16(size)
+        self.Raw(data)
+    }
+
+    // Adds an empty TPM2B structure.
+    fn Empty(&self) void {
+        self.U16(0)
+    }
+
+    // Returns what was written.
+    fn Finish(&self) Result<own bytes.Bytes, Error> {
+        if self.failed return .Err(.TooLong("a command"))
+        const done = self.builder.Finish() else {
+            return .Err(.TooLong("a command"))
+        }
+        .Ok(done)
+    }
+}
+
+// Starts an empty structure.
+fn NewWriter() own Writer {
+    const opened = bytes.NewBuilder(wireLimit()) else {
+        panic("tpm2: cannot allocate a command buffer")
+    }
+    own Writer {
+        builder = opened
+        failed = false
+    }
+}
+
+// Reads a big-endian TPM structure from the front.
+struct Reader {
+    data own bytes.Bytes
+    at u64
+    size u64
+
+    // Returns how many bytes are left.
+    fn Left(self) u64 {
+        self.size - self.at
+    }
+
+    fn number(&self, size u64) Result<u64, Error> {
+        if self.Left() < size return .Err(.Malformed("short structure"))
+        var value u64 = 0
+        var index u64 = 0
+        while index < size {
+            const byte = self.data.At(self.at + index) else {
+                return .Err(.Malformed("short structure"))
+            }
+            value = (value << 8) | byte
+            index += 1
+        }
+        self.at += size
+        .Ok(value)
+    }
+
+    // Reads one byte.
+    fn U8(&self) Result<u64, Error> {
+        self.number(1)
+    }
+
+    // Reads two bytes.
+    fn U16(&self) Result<u64, Error> {
+        self.number(2)
+    }
+
+    // Reads four bytes.
+    fn U32(&self) Result<u64, Error> {
+        self.number(4)
+    }
+
+    // Reads eight bytes.
+    fn U64(&self) Result<u64, Error> {
+        self.number(8)
+    }
+
+    // Reads the next `count` bytes.
+    fn Take(&self, count u64) Result<own bytes.Bytes, Error> {
+        if self.Left() < count return .Err(.Malformed("short structure"))
+        const part = self.data.Slice(self.at, self.at + count) else {
+            return .Err(.Malformed("short structure"))
+        }
+        self.at += count
+        .Ok(part)
+    }
+
+    // Reads a TPM2B structure and returns what it holds.
+    fn Sized(&self) Result<own bytes.Bytes, Error> {
+        const size = self.U16() else problem {
+            return .Err(problem)
+        }
+        self.Take(size)
+    }
+
+    // Reads a TPM2B structure and returns it whole, with its length, as it
+    // is stored in a file.
+    fn SizedWhole(&self) Result<own bytes.Bytes, Error> {
+        const start = self.at
+        const size = self.U16() else problem {
+            return .Err(problem)
+        }
+        if self.Left() < size return .Err(.Malformed("short structure"))
+        self.at = start
+        self.Take(size + 2)
+    }
+
+    // Moves past `count` bytes.
+    fn Skip(&self, count u64) Result<void, Error> {
+        if self.Left() < count return .Err(.Malformed("short structure"))
+        self.at += count
+        .Ok
+    }
+}
+
+// Starts reading a copy of `data`.
+fn NewReader(data bytes.Bytes) Result<own Reader, Error> {
+    const size = data.Len() else {
+        return .Err(.Malformed("unreadable bytes"))
+    }
+    const copied = data.Copy() else {
+        return .Err(.Malformed("unreadable bytes"))
+    }
+    .Ok(own Reader {
+        data = copied
+        at = 0
+        size = size
+    })
+}
+
+// Returns an empty value.
+fn Nothing() own bytes.Bytes {
+    bytes.FromText("")
+}

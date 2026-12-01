@@ -1,0 +1,140 @@
+package tpm2
+
+import std.bytes
+import texts
+
+fn hexOf(data bytes.Bytes) String {
+    const digits = "0123456789abcdef"
+    var out = ""
+    var index u64 = 0
+    while index < lengthOf(data) {
+        const value = data.At(index) else {
+            return out
+        }
+        out = out + texts.Slice(digits, value >> 4, (value >> 4) + 1) +
+            texts.Slice(digits, value & 15, (value & 15) + 1)
+        index += 1
+    }
+    out
+}
+
+test "the writer lays values out big-endian and the reader takes them back" {
+    var out = NewWriter()
+    out.U8(1)
+    out.U16(515)
+    out.U32(67438087)
+    out.U64(578437695752307201)
+    out.Sized(bytes.FromText("ab"))
+    out.Empty()
+    const written = out.Finish() else {
+        expect(false)
+        return
+    }
+    expect(hexOf(written) == "010203040506070807060504030201000261620000")
+    const opened = NewReader(written) else {
+        expect(false)
+        return
+    }
+    var reader = opened
+    const first = reader.U8() else {
+        expect(false)
+        return
+    }
+    const second = reader.U16() else {
+        expect(false)
+        return
+    }
+    const third = reader.U32() else {
+        expect(false)
+        return
+    }
+    const fourth = reader.U64() else {
+        expect(false)
+        return
+    }
+    expect(first == 1 && second == 515 && third == 67438087)
+    expect(fourth == 578437695752307201)
+    const sized = reader.Sized() else {
+        expect(false)
+        return
+    }
+    expect(bytes.ConstantTimeEqual(sized, bytes.FromText("ab")))
+    const empty = reader.Sized() else {
+        expect(false)
+        return
+    }
+    expect(lengthOf(empty) == 0 && reader.Left() == 0)
+    var short = false
+    match reader.U8() {
+        Ok(_): {}
+        Err(problem): {
+            short = true
+        }
+    }
+    expect(short)
+}
+
+test "a sized value longer than what is left is malformed" {
+    var out = NewWriter()
+    out.U16(5)
+    out.Raw(bytes.FromText("abc"))
+    const written = out.Finish() else {
+        expect(false)
+        return
+    }
+    const opened = NewReader(written) else {
+        expect(false)
+        return
+    }
+    var reader = opened
+    var malformed = false
+    match reader.Sized() {
+        Ok(_): {}
+        Err(problem): {
+            malformed = true
+        }
+    }
+    expect(malformed)
+}
+
+test "the templates are the ones TCG defines" {
+    const storage = StorageTemplate() else {
+        expect(false)
+        return
+    }
+    expect(
+        hexOf(storage) ==
+        "0023000b0003007200000006008000430010000300100000" + "0000"
+    )
+    const sealed = SealTemplate(Nothing()) else {
+        expect(false)
+        return
+    }
+    expect(hexOf(sealed) == "0008000b00000052000000100000")
+    const signing = SigningTemplate() else {
+        expect(false)
+        return
+    }
+    expect(
+        hexOf(signing) ==
+        "0023000b00040072000000100018000b0003001000000000"
+    )
+}
+
+test "a PCR selection covers the SHA-256 bank with a three-byte bitmap" {
+    const selection = PCRSelection(65543) else {
+        expect(false)
+        return
+    }
+    expect(hexOf(selection) == "00000001000b03070001")
+}
+
+test "response codes are named" {
+    expect(IsLockout(2337))
+    expect(IsAuthFailure(2446) && IsAuthFailure(162))
+    expect(DescribeCode(2446) == "authorization failed")
+    expect(DescribeCode(2337) == "the TPM is in dictionary-attack lockout")
+    expect(Describe(.Response(2446)) == "the TPM answered 0000098e " +
+        "(authorization failed)")
+    expect(Describe(.Malformed("short")) == "malformed answer: short")
+}

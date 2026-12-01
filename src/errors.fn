@@ -1,0 +1,84 @@
+package tpm2
+
+import std.text
+import texts
+
+// Tells why a TPM command failed.
+enum Error {
+    // The TPM answered with a response code other than success.
+    Response(code u64)
+    // The transport to the TPM failed, or no TPM was found.
+    Transport(reason String)
+    // An answer did not have the shape the command defines.
+    Malformed(reason String)
+    // A value does not fit the size its structure allows.
+    TooLong(what String)
+}
+
+// Says in words what went wrong.
+fn Describe(error Error) String {
+    match error {
+        Response(code): {
+            "the TPM answered " + Hex(code, 8) + " (" + DescribeCode(code) +
+                ")"
+        }
+        Transport(reason): text.Copy(reason)
+        Malformed(reason): "malformed answer: " + reason
+        TooLong(what): what + " is too long"
+    }
+}
+
+// Writes a number as lowercase hexadecimal, padded with zeros to at least
+// `width` digits.
+fn Hex(value u64, width u64) String {
+    const digits = "0123456789abcdef"
+    var out = ""
+    var rest = value
+    while rest > 0 {
+        const digit = rest % 16
+        out = texts.Slice(digits, digit, digit + 1) + out
+        rest = rest / 16
+    }
+    while text.ByteLen(out) < width {
+        out = "0" + out
+    }
+    out
+}
+
+// Returns the response code without the handle, session or parameter
+// number a format-one code carries.
+fn BaseCode(code u64) u64 {
+    if (code & 128) != 0 return code & 191
+    code
+}
+
+// Tells whether a response code says the TPM is in dictionary-attack
+// lockout.
+fn IsLockout(code u64) bool {
+    (code & 4095) == 2337
+}
+
+// Tells whether a response code says an authorization value or policy was
+// wrong.
+fn IsAuthFailure(code u64) bool {
+    const base = BaseCode(code)
+    base == 142 || base == 162 || base == 157
+}
+
+// Names the common response codes.
+fn DescribeCode(code u64) String {
+    if IsLockout(code) return "the TPM is in dictionary-attack lockout"
+    const base = BaseCode(code)
+    if base == 142 return "authorization failed"
+    if base == 162 return "authorization failed without lockout implications"
+    if base == 157 return "the policy check failed"
+    if base == 139 return "the handle is not correct for the use"
+    textOf(code)
+}
+
+fn textOf(code u64) String {
+    if (code & 2304) == 2304 return "warning"
+    if (code & 128) != 0 return "format-one error"
+    if (code & 256) != 0 return "error"
+    "TPM 1.2 or vendor code"
+}

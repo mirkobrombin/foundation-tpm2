@@ -1,0 +1,278 @@
+package tpm2
+
+import std.bytes
+
+// Names the owner hierarchy.
+fn Owner() u64 {
+    1073741825
+}
+
+// Names the endorsement hierarchy.
+fn Endorsement() u64 {
+    1073741835
+}
+
+// Names the null hierarchy.
+fn NullHierarchy() u64 {
+    1073741831
+}
+
+fn algorithmSha256() u64 {
+    11
+}
+
+fn algorithmNull() u64 {
+    16
+}
+
+fn algorithmEcc() u64 {
+    35
+}
+
+fn algorithmKeyedHash() u64 {
+    8
+}
+
+fn algorithmEcdsa() u64 {
+    24
+}
+
+fn curveP256() u64 {
+    3
+}
+
+// Object attribute: the object cannot leave this TPM.
+fn FixedTPM() u64 {
+    2
+}
+
+// Object attribute: the object cannot move to another parent.
+fn FixedParent() u64 {
+    16
+}
+
+// Object attribute: the TPM made the sensitive part itself.
+fn SensitiveDataOrigin() u64 {
+    32
+}
+
+// Object attribute: the authorization value alone authorizes the user
+// role.
+fn UserWithAuth() u64 {
+    64
+}
+
+// Object attribute: a restricted key, signing or decrypting only TPM
+// structures.
+fn Restricted() u64 {
+    65536
+}
+
+// Object attribute: a decryption key, as every storage parent is.
+fn Decrypt() u64 {
+    131072
+}
+
+// Object attribute: a signing key.
+fn Sign() u64 {
+    262144
+}
+
+// Returns the template of an ECC P-256 storage parent with AES-128 CFB,
+// the standard TCG storage root key.
+fn StorageTemplate() Result<own bytes.Bytes, Error> {
+    var out = NewWriter()
+    out.U16(algorithmEcc())
+    out.U16(algorithmSha256())
+    const attributes = FixedTPM() | FixedParent() | SensitiveDataOrigin() |
+        UserWithAuth() | Restricted() | Decrypt()
+    out.U32(attributes)
+    out.Empty()
+    out.U16(6)
+    out.U16(128)
+    out.U16(67)
+    out.U16(algorithmNull())
+    out.U16(curveP256())
+    out.U16(algorithmNull())
+    out.Empty()
+    out.Empty()
+    out.Finish()
+}
+
+// Returns the template of a sealed data object. With a policy digest the
+// object is unsealed only through that policy; without one, by its
+// authorization value.
+fn SealTemplate(policy bytes.Bytes) Result<own bytes.Bytes, Error> {
+    var out = NewWriter()
+    out.U16(algorithmKeyedHash())
+    out.U16(algorithmSha256())
+    var attributes = FixedTPM() | FixedParent()
+    if lengthOf(policy) == 0 {
+        attributes = attributes | UserWithAuth()
+    }
+    out.U32(attributes)
+    out.Sized(policy)
+    out.U16(algorithmNull())
+    out.Empty()
+    out.Finish()
+}
+
+// Returns the template of an ECC P-256 ECDSA signing key with SHA-256.
+fn SigningTemplate() Result<own bytes.Bytes, Error> {
+    var out = NewWriter()
+    out.U16(algorithmEcc())
+    out.U16(algorithmSha256())
+    const attributes = FixedTPM() | FixedParent() | SensitiveDataOrigin() |
+        UserWithAuth() | Sign()
+    out.U32(attributes)
+    out.Empty()
+    out.U16(algorithmNull())
+    out.U16(algorithmEcdsa())
+    out.U16(algorithmSha256())
+    out.U16(curveP256())
+    out.U16(algorithmNull())
+    out.Empty()
+    out.Empty()
+    out.Finish()
+}
+
+// Returns a selection of PCRs of the SHA-256 bank, given as a bitmap of
+// PCR indices 0 to 23.
+fn PCRSelection(mask u64) Result<own bytes.Bytes, Error> {
+    var out = NewWriter()
+    out.U32(1)
+    out.U16(algorithmSha256())
+    out.U8(3)
+    out.U8(mask & 255)
+    out.U8((mask >> 8) & 255)
+    out.U8((mask >> 16) & 255)
+    out.Finish()
+}
+
+// The public area of an object as the TPM reports it.
+struct Public {
+    // Holds the public area as stored in a file: a TPM2B_PUBLIC.
+    Whole own bytes.Bytes
+    // Holds the object name: the name algorithm and the digest of the
+    // public area.
+    Name own bytes.Bytes
+    // Holds the size of the authorization policy digest.
+    PolicySize u64
+    // Holds the X coordinate of an ECC key, empty for other objects.
+    X own bytes.Bytes
+    // Holds the Y coordinate of an ECC key, empty for other objects.
+    Y own bytes.Bytes
+}
+
+fn skipScheme(&reader Reader) Result<void, Error> {
+    const scheme = reader.U16() else problem {
+        return .Err(problem)
+    }
+    if scheme == algorithmNull() return .Ok
+    reader.Skip(2)
+}
+
+// Reads the parts of a TPM2B_PUBLIC this package uses.
+fn ParsePublic(whole bytes.Bytes, name bytes.Bytes) Result<own Public, Error> {
+    const readerRead = NewReader(whole) else problem {
+        return .Err(problem)
+    }
+    var reader = readerRead
+    match reader.U16() {
+        Ok(_): {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    const kind = reader.U16() else problem {
+        return .Err(problem)
+    }
+    match reader.Skip(6) {
+        Ok: {}
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    const policy = reader.Sized() else problem {
+        return .Err(problem)
+    }
+    var x = Nothing()
+    var y = Nothing()
+    if kind == algorithmEcc() {
+        const symmetric = reader.U16() else problem {
+            return .Err(problem)
+        }
+        if symmetric != algorithmNull() {
+            match reader.Skip(4) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+        }
+        match skipScheme(&reader) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match reader.Skip(2) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        match skipScheme(&reader) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const xRead = reader.Sized() else problem {
+            return .Err(problem)
+        }
+        x = xRead
+        const yRead = reader.Sized() else problem {
+            return .Err(problem)
+        }
+        y = yRead
+    }
+    const kept = whole.Copy() else {
+        return .Err(.Malformed("unreadable public area"))
+    }
+    const named = name.Copy() else {
+        return .Err(.Malformed("unreadable name"))
+    }
+    .Ok(own Public {
+        Whole = kept
+        Name = named
+        PolicySize = lengthOf(policy)
+        X = x
+        Y = y
+    })
+}
+
+// A sealed or key object as Create returns it, both parts as stored in a
+// file.
+struct Created {
+    // Holds the TPM2B_PRIVATE.
+    Private own bytes.Bytes
+    // Holds the TPM2B_PUBLIC.
+    Public own bytes.Bytes
+}
+
+// An object loaded under its parent.
+struct Loaded {
+    // Holds the transient handle.
+    Handle u64
+    // Holds the object name.
+    Name own bytes.Bytes
+}
+
+// An ECDSA signature.
+struct Signature {
+    // Holds R.
+    R own bytes.Bytes
+    // Holds S.
+    S own bytes.Bytes
+}

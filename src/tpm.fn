@@ -1,0 +1,47 @@
+package tpm2
+
+import std.bytes
+
+fn sensitive(
+    value bytes.Bytes,
+    data bytes.Bytes
+) Result<own bytes.Bytes, Error> {
+    var inner = NewWriter()
+    inner.Sized(value)
+    inner.Sized(data)
+    const body = inner.Finish() else problem {
+        return .Err(problem)
+    }
+    var out = NewWriter()
+    out.Sized(body)
+    out.Finish()
+}
+
+fn creationParams(&request Request) void {
+    request.Params.Empty()
+    request.Params.U32(0)
+}
+
+
+// Finds a property in a TPML_TAGGED_TPM_PROPERTY list.
+fn PropertyOf(list bytes.Bytes, property u64) Option<u64> {
+    const readerRead = NewReader(list) else {
+        return .None
+    }
+    var reader = readerRead
+    const count = reader.U32() else {
+        return .None
+    }
+    var index u64 = 0
+    while index < count {
+        const tag = reader.U32() else {
+            return .None
+        }
+        const value = reader.U32() else {
+            return .None
+        }
+        if tag == property return .Some(value)
+        index += 1
+    }
+    .None
+}

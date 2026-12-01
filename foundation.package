@@ -1,0 +1,9 @@
+format foundation.package/v1
+name tpm2
+version 0.1.0
+language 1
+fcs strict
+source src
+test_source tests
+dependency linux ^0.1.45 registry foundation
+dependency texts ^0.1.10 registry foundation
